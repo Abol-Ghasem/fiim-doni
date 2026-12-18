@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#141414" />
+  <title>نتفلیکس فارسی — تماشا و دانلود فیلم و سریال</title>
+  <link rel="stylesheet" href="/css/netflix.css" />
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js" defer></script>
+</head>
+<body>
+  <!-- Top Header -->
+  <header class="nf-header" id="nfHeader">
+    <div class="nf-header-right">
+      <button class="nf-mobile-menu-btn" id="mobileMenuBtn" type="button" aria-label="منو">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4 6h16M4 12h16M4 18h16" stroke-linecap="round"/>
+        </svg>
+      </button>
+
+      <a href="#home" class="nf-logo" data-route="home" aria-label="Home">
+        <svg viewBox="0 0 111 30" class="nf-logo-svg" aria-hidden="true">
+          <path fill="#E50914" d="M105.062 14.28L111 30c-1.75-.25-3.499-.563-5.28-.845l-3.345-8.686-3.437 7.969c-1.687-.282-3.344-.376-5.031-.595l6.031-13.75L94.468 0h5.063l3.062 7.874L105.875 0h5.124l-5.937 14.28zM90.47 0h-4.594v27.25c1.5.094 3.062.156 4.594.343V0zm-8.563 26.937c-4.187-.281-8.375-.53-12.656-.625V0h4.687v21.875c2.688.062 5.375.28 7.969.405v4.657zM64.25 10.657v4.687h-6.406V26H53.22V0h13.125v4.687h-8.5v5.97h6.406zm-18.906-5.97V26.25c-1.563 0-3.156 0-4.688.062V4.687h-4.844V0h14.406v4.687h-4.874zM30.75 15.593c-2.062 0-4.5 0-6.25.095v6.968c2.75-.188 5.5-.406 8.281-.5v4.5l-12.968 1.032V0H32.78v4.687H24.5V11c1.813 0 4.594-.094 6.25-.094v4.688zM4.78 12.968v16.375C3.094 29.531 1.593 29.75 0 30V0h4.469l6.093 17.032V0h4.688v28.062c-1.656.282-3.344.376-5.125.625L4.78 12.968z"/>
+        </svg>
+      </a>
+
+      <nav class="nf-nav" id="nfNav">
+        <a href="#home" class="nf-nav-link active" data-route="home">خانه</a>
+        <a href="#series" class="nf-nav-link" data-route="series">سریال‌ها</a>
+        <a href="#movies" class="nf-nav-link" data-route="movies">فیلم‌ها</a>
+        <a href="#latest" class="nf-nav-link" data-route="latest">تازه‌ها و پرطرفدار</a>
+        <a href="#mylist" class="nf-nav-link" data-route="mylist">لیست من</a>
+      </nav>
+    </div>
+
+    <div class="nf-header-left">
+      <form class="nf-search-box" id="headerSearchForm">
+        <button type="button" class="nf-search-toggle" id="searchToggleBtn" aria-label="جستجو">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="11" cy="11" r="7"/>
+            <path d="M21 21l-4.35-4.35" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <input type="search" id="headerSearchInput" placeholder="عنوان فیلم، سریال یا نام انگلیسی..." autocomplete="off" />
+        <button type="button" class="nf-search-clear" id="searchClearBtn" aria-label="پاک کردن" hidden>×</button>
+      </form>
+
+      <div class="nf-profile-btn" title="مهمان">
+        <span class="nf-avatar">G</span>
+        <span class="nf-profile-name">مهمان</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Mobile Drawer Navigation -->
+  <div class="nf-mobile-drawer" id="mobileDrawer" hidden>
+    <div class="nf-drawer-backdrop" id="drawerBackdrop"></div>
+    <aside class="nf-drawer-panel">
+      <div class="nf-drawer-head">
+        <span class="nf-drawer-brand">NETFLIX</span>
+        <button type="button" class="nf-icon-btn" id="closeDrawerBtn">✕</button>
+      </div>
+      <nav class="nf-drawer-links">
+        <a href="#home" class="nf-drawer-link" data-route="home">خانه</a>
+        <a href="#series" class="nf-drawer-link" data-route="series">سریال‌ها</a>
+        <a href="#movies" class="nf-drawer-link" data-route="movies">فیلم‌ها</a>
+        <a href="#latest" class="nf-drawer-link" data-route="latest">تازه‌ها و پرطرفدار</a>
+        <a href="#mylist" class="nf-drawer-link" data-route="mylist">لیست من</a>
+      </nav>
+    </aside>
+  </div>
+
+  <!-- Main Content Container -->
+  <main id="appRoot"></main>
+
+  <!-- Footer -->
+  <footer class="nf-footer">
+    <div class="nf-footer-inner">
+      <div class="nf-footer-top">نتفلیکس فارسی — تماشای آنلاین و دانلود فیلم و سریال</div>
+      <div class="nf-footer-cols">
+        <div>
+          <h4>درباره</h4>
+          <p>کتابخانه‌ای از فیلم‌ها و سریال‌های ایرانی و خارجی با دوبله و زیرنویس فارسی.</p>
+        </div>
+        <div>
+          <h4>پشتیبانی</h4>
+          <p>برای پخش فایل‌های MKV از پلیرهای VLC یا MX Player استفاده کنید.</p>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Title Detail Modal -->
+  <div class="nf-modal-backdrop" id="detailModal" hidden role="dialog" aria-modal="true">
+    <div class="nf-modal" id="detailModalCard">
+      <button type="button" class="nf-modal-close" id="closeDetailModal" aria-label="بستن">✕</button>
+      <div id="detailModalContent"></div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Inline Player -->
+  <div class="nf-player-overlay" id="playerOverlay" hidden>
+    <div class="nf-player-topbar">
+      <button type="button" class="nf-player-back" id="closePlayerBtn">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <path d="M9 18l6-6-6-6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>بازگشت</span>
+      </button>
+      <div class="nf-player-title-wrap">
+        <div class="nf-player-title" id="playerTitle">در حال پخش...</div>
+        <div class="nf-player-subtitle" id="playerSubtitle"></div>
+      </div>
+      <div class="nf-player-tools">
+        <select id="playerQualitySelect" class="nf-select-sm" hidden></select>
+        <button type="button" class="nf-btn-glass" id="playerProxyToggleBtn" title="تغییر حالت پخش">حالت پخش</button>
+        <button type="button" class="nf-btn-glass" id="playerCopyUrlBtn">کپی لینک</button>
+        <a class="nf-btn-glass" id="playerOpenExternalBtn" href="#" target="_blank" rel="noreferrer">دانلود فایل</a>
+      </div>
+    </div>
+    <div class="nf-player-stage">
+      <video id="nfVideo" controls playsinline autoplay></video>
+      <div class="nf-player-notice" id="playerNotice" hidden></div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="nf-toast" id="nfToast" hidden></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
