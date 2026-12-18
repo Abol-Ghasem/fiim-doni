@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import dns from 'node:dns';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import persianhiveIndex from './persianhive-index.js';
 
 // IPv4-first avoids long fallback delays on networks where IPv6 AAAA lookups
@@ -17,69 +18,105 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const sessionCache = {
   dornatvNonce: { value: null, expiresAt: 0 },
   donyayeNonce: { value: null, cookie: null, expiresAt: 0 },
-  homeCache: { data: null, expiresAt: 0 },
+  homeCache: { data: null, key: '', updatedAt: 0, expiresAt: 0 },
   network: { data: null, expiresAt: 0 },
 };
 
+let networkDetectionPromise = null;
+let homeRefreshPromise = null;
+let nextHomeRefreshAt = 0;
+
+const POSTER_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const POSTER_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const POSTER_FETCH_TIMEOUT_MS = 4000;
+const POSTER_MAX_BYTES = 8 * 1024 * 1024;
+const posterCache = new Map();
+const posterInFlight = new Map();
+let posterCacheBytes = 0;
+
 // The server runs on the user's own machine, so its outbound IP equals the
 // user's connection IP — enough to tell "inside Iran" from "VPN/tunnel".
+// Network detection is single-flight so /api/home and /api/providers never
+// duplicate the same external lookup on a cold start.
 async function detectNetwork(force = false) {
   if (!force && sessionCache.network.data && Date.now() < sessionCache.network.expiresAt) {
     return sessionCache.network.data;
   }
+  if (networkDetectionPromise) return networkDetectionPromise;
+
+  const promise = detectNetworkFromServices();
+  networkDetectionPromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (networkDetectionPromise === promise) networkDetectionPromise = null;
+  }
+}
+
+async function detectNetworkFromServices() {
+  const controllers = [];
+  const request = async (url, parse) => {
+    const controller = new AbortController();
+    controllers.push(controller);
+    const timeout = setTimeout(() => controller.abort(), 3500);
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return await parse(response);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
 
   const services = [
-    async () => {
-      const r = await fetch('https://ipwho.is/', { signal: AbortSignal.timeout(6000) });
-      const d = await r.json();
-      if (!d.success || !d.country_code) throw new Error('bad response');
-      return { ip: d.ip, country: d.country, countryCode: d.country_code };
-    },
-    async () => {
-      const r = await fetch('http://ip-api.com/json/?fields=status,country,countryCode,query', {
-        signal: AbortSignal.timeout(6000),
-      });
-      const d = await r.json();
-      if (d.status !== 'success') throw new Error('bad response');
-      return { ip: d.query, country: d.country, countryCode: d.countryCode };
-    },
-    async () => {
-      const r = await fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(6000) });
-      const t = await r.text();
-      const loc = t.match(/^loc=(.+)$/m)?.[1];
-      const ip = t.match(/^ip=(.+)$/m)?.[1];
-      if (!loc) throw new Error('bad response');
-      return { ip, country: loc, countryCode: loc };
-    },
+    () => request('https://ipwho.is/', async (response) => {
+      const data = await response.json();
+      if (!data.success || !data.country_code) throw new Error('bad response');
+      return { ip: data.ip, country: data.country, countryCode: data.country_code };
+    }),
+    () => request('http://ip-api.com/json/?fields=status,country,countryCode,query', async (response) => {
+      const data = await response.json();
+      if (data.status !== 'success') throw new Error('bad response');
+      return { ip: data.query, country: data.country, countryCode: data.countryCode };
+    }),
+    () => request('https://www.cloudflare.com/cdn-cgi/trace', async (response) => {
+      const text = await response.text();
+      const countryCode = text.match(/^loc=(.+)$/m)?.[1];
+      const ip = text.match(/^ip=(.+)$/m)?.[1];
+      if (!countryCode) throw new Error('bad response');
+      return { ip, country: countryCode, countryCode };
+    }),
   ];
 
-  for (const svc of services) {
-    try {
-      const res = await svc();
-      const data = {
+  let result = null;
+  try {
+    // Race independent providers; the first healthy response wins instead of
+    // waiting up to six seconds for each service in sequence.
+    result = await Promise.any(services.map((service) => service()));
+  } catch {}
+  controllers.forEach((controller) => controller.abort());
+
+  const data = result
+    ? {
         ok: true,
-        ip: res.ip || '',
-        country: res.country || '',
-        countryCode: res.countryCode || '',
-        isIran: res.countryCode === 'IR',
+        ip: result.ip || '',
+        country: result.country || '',
+        countryCode: result.countryCode || '',
+        isIran: result.countryCode === 'IR',
+        checkedAt: new Date().toISOString(),
+      }
+    : {
+        ok: false,
+        ip: '',
+        country: '',
+        countryCode: '',
+        isIran: null,
         checkedAt: new Date().toISOString(),
       };
-      // Short TTL so flipping the VPN is picked up automatically within a minute.
-      sessionCache.network = { data, expiresAt: Date.now() + 60 * 1000 };
-      return data;
-    } catch {}
-  }
 
-  const fallback = {
-    ok: false,
-    ip: '',
-    country: '',
-    countryCode: '',
-    isIran: null,
-    checkedAt: new Date().toISOString(),
-  };
-  sessionCache.network = { data: fallback, expiresAt: Date.now() + 60 * 1000 };
-  return fallback;
+  // A short TTL makes VPN changes visible quickly without repeated lookups.
+  sessionCache.network = { data, expiresAt: Date.now() + 60 * 1000 };
+  return data;
 }
 
 const MIME_TYPES = {
@@ -265,6 +302,113 @@ function posterPlaceholderSvg(title = '') {
 </svg>`;
 }
 
+function getCachedPoster(url) {
+  const entry = posterCache.get(url);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    posterCache.delete(url);
+    posterCacheBytes -= entry.buffer.length;
+    return null;
+  }
+  // Map insertion order doubles as a small LRU list.
+  posterCache.delete(url);
+  posterCache.set(url, entry);
+  return entry;
+}
+
+function cachePoster(url, entry) {
+  if (!entry?.buffer?.length || entry.buffer.length > POSTER_CACHE_MAX_BYTES) return;
+  const previous = posterCache.get(url);
+  if (previous) {
+    posterCache.delete(url);
+    posterCacheBytes -= previous.buffer.length;
+  }
+  while (posterCacheBytes + entry.buffer.length > POSTER_CACHE_MAX_BYTES && posterCache.size) {
+    const oldestKey = posterCache.keys().next().value;
+    const oldest = posterCache.get(oldestKey);
+    posterCache.delete(oldestKey);
+    posterCacheBytes -= oldest.buffer.length;
+  }
+  posterCache.set(url, { ...entry, expiresAt: Date.now() + POSTER_CACHE_TTL_MS });
+  posterCacheBytes += entry.buffer.length;
+}
+
+async function tryFetchPoster(url, referer, signal = AbortSignal.timeout(POSTER_FETCH_TIMEOUT_MS)) {
+  try {
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent': UA,
+        Referer: referer,
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        'Accept-Language': 'fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7',
+      },
+      redirect: 'follow',
+      signal,
+    });
+    if (!response.ok) return null;
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.startsWith('image/')) return null;
+    const contentLength = Number(response.headers.get('content-length') || 0);
+    if (contentLength > POSTER_MAX_BYTES) return null;
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (!buffer.length || buffer.length > POSTER_MAX_BYTES) return null;
+    return { buffer, contentType };
+  } catch {
+    return null;
+  }
+}
+
+async function loadPoster(url) {
+  const cached = getCachedPoster(url);
+  if (cached) return cached;
+  if (posterInFlight.has(url)) return posterInFlight.get(url);
+
+  const request = (async () => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+    } catch {
+      return null;
+    }
+
+    const origin = `${parsed.origin}/`;
+    // Race the origin against a resized WebP fallback. Whichever succeeds first
+    // wins; a blocked/slow host no longer adds another full timeout in series.
+    const source = `${parsed.host}${parsed.pathname}${parsed.search}`;
+    const params = new URLSearchParams({ url: source, w: '420', h: '630', fit: 'cover', output: 'webp', q: '78' });
+    const fallbackUrl = `https://images.weserv.nl/?${params}`;
+    const controllers = [];
+    const attempt = async (candidateUrl, referer) => {
+      const controller = new AbortController();
+      controllers.push(controller);
+      const timeout = setTimeout(() => controller.abort(), POSTER_FETCH_TIMEOUT_MS);
+      try {
+        const result = await tryFetchPoster(candidateUrl, referer, controller.signal);
+        if (!result) throw new Error('No image response');
+        return result;
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+
+    let result = null;
+    try {
+      result = await Promise.any([attempt(url, origin), attempt(fallbackUrl, '')]);
+    } catch {}
+    controllers.forEach((controller) => controller.abort());
+    if (result) cachePoster(url, result);
+    return result;
+  })();
+
+  posterInFlight.set(url, request);
+  try {
+    return await request;
+  } finally {
+    if (posterInFlight.get(url) === request) posterInFlight.delete(url);
+  }
+}
+
 // Parallel upstream calls from one Node process saturate DNS/socket resources
 // and make healthy sites look like they timed out, so provider searches are
 // queued through a small fixed-size pool.
@@ -299,7 +443,7 @@ async function withTransientRetry(fn) {
   }
 }
 
-async function httpFetch(url, { method = 'GET', headers = {}, body = null, timeoutMs = 15000 } = {}) {
+async function httpFetch(url, { method = 'GET', headers = {}, body = null, timeoutMs = 10000 } = {}) {
   const res = await fetch(url, {
     method,
     headers: { 'User-Agent': UA, ...headers },
@@ -1584,10 +1728,34 @@ function parseFarsiplexList(html) {
   return items;
 }
 
-async function buildHomeFeed() {
+function buildLocalHomeFeed() {
+  const posterUrl = (raw) => /^https?:\/\//i.test(raw || '') ? raw : (raw ? `https://${raw}` : '');
+  const makeItem = (entry, type) => ({
+    id: `${type}:${entry.s}`,
+    title: entry.n,
+    url: `persianhive:${type}:${entry.s}`,
+    poster: posterUrl(entry.p),
+    type: type === 'series' ? 'سریال' : 'فیلم',
+    mediaType: type,
+    provider: 'persianhive',
+    providerName: PROVIDERS.persianhive.name,
+    vpnRequired: false,
+    ...(type === 'series' ? { meta: `${(entry.e || []).length} قسمت` } : {}),
+  });
+  const movies = (persianhiveIndex.movies || []).slice(0, 12).map((entry) => makeItem(entry, 'movie'));
+  const series = (persianhiveIndex.series || []).slice(0, 12).map((entry) => makeItem(entry, 'series'));
+  const rows = [
+    { id: 'quick-movies', title: 'فیلم‌های ایرانی تماشایی', provider: 'persianhive', vpnRequired: false, items: movies },
+    { id: 'quick-series', title: 'سریال‌های ایرانی پربازدید', provider: 'persianhive', vpnRequired: false, items: series },
+  ].filter((row) => row.items.length);
+  const hero = [...movies, ...series].find((item) => item.poster) || movies[0] || series[0] || null;
+  return { hero, rows, updatedAt: 0 };
+}
+
+async function buildHomeFeed(force = false) {
   const network = await detectNetwork(false);
   const cacheKey = `${network.isIran}`;
-  if (sessionCache.homeCache.data && sessionCache.homeCache.key === cacheKey && Date.now() < sessionCache.homeCache.expiresAt) {
+  if (!force && sessionCache.homeCache.data && sessionCache.homeCache.key === cacheKey && Date.now() < sessionCache.homeCache.expiresAt) {
     return sessionCache.homeCache.data;
   }
 
@@ -1601,25 +1769,16 @@ async function buildHomeFeed() {
     }));
   };
 
-  const retryOnce = async (fn) => {
-    try {
-      return await fn();
-    } catch {
-      await new Promise((r) => setTimeout(r, 900));
-      return fn();
-    }
-  };
-
-  // Load many providers at once but through the pool so we don't break DNS.
+  // Feed updates are background work now; do not retry failed providers here.
+  // A single failed source should not keep the entire refresh busy for seconds.
   const loads = {
-    filmkio: retryOnce(() => homeLimit(() => PROVIDERS.filmkio.latest())),
-    cartoonflixMovies: retryOnce(() => homeLimit(() => PROVIDERS.cartoonflix.search('', { perPage: 12 }).then((r) => {
-      return r;
-    }))),
-    cartoonflixSeries: retryOnce(() => homeLimit(async () => {
+    filmkio: homeLimit(() => PROVIDERS.filmkio.latest()),
+    cartoonflixMovies: homeLimit(() => PROVIDERS.cartoonflix.search('', { perPage: 12 })),
+    cartoonflixSeries: homeLimit(async () => {
       const base = 'https://cartoonflix.ir';
       const res = await httpFetch(`${base}/wp-json/wp/v2/posts?type_of_post=48&per_page=12&_fields=id,slug,title,excerpt,type_of_post,yoast_head_json.og_image`, {
         headers: { Accept: 'application/json', Referer: `${base}/` },
+        timeoutMs: 8000,
       });
       if (!res.ok) return { items: [] };
       const list = JSON.parse(res.text);
@@ -1631,26 +1790,26 @@ async function buildHomeFeed() {
         type: 'سریال',
         mediaType: 'series',
       })) };
-    })),
-    film2movie: retryOnce(() => homeLimit(() => PROVIDERS.film2movie.search('', { perPage: 18 }))),
-    hexdl: retryOnce(() => homeLimit(() => PROVIDERS.hexdl.latest())),
-    farsihub: retryOnce(() => homeLimit(() => PROVIDERS.farsihub.search('', { perPage: 12 }))),
-    dornatv1: retryOnce(() => homeLimit(async () => {
-      const res = await httpFetch('https://dornatv1.top/', { timeoutMs: 12000 });
+    }),
+    film2movie: homeLimit(() => PROVIDERS.film2movie.search('', { perPage: 18 })),
+    hexdl: homeLimit(() => PROVIDERS.hexdl.latest()),
+    farsihub: homeLimit(() => PROVIDERS.farsihub.search('', { perPage: 12 })),
+    dornatv1: homeLimit(async () => {
+      const res = await httpFetch('https://dornatv1.top/', { timeoutMs: 8000 });
       if (!res.ok) return { items: [] };
       return { items: parseDornaHome(res.text) };
-    })),
-    f2mb: retryOnce(() => homeLimit(async () => {
-      const res = await httpFetch('https://www.f2mb.top/', { timeoutMs: 12000 });
+    }),
+    f2mb: homeLimit(async () => {
+      const res = await httpFetch('https://www.f2mb.top/', { timeoutMs: 8000 });
       if (!res.ok) return { items: [] };
       return { items: parseF2mbHome(res.text) };
-    })),
-    farsiplex: retryOnce(() => homeLimit(async () => {
-      const res = await httpFetch('https://farsiplex.com/movie/', { headers: { Referer: 'https://farsiplex.com/' }, timeoutMs: 12000 });
+    }),
+    farsiplex: homeLimit(async () => {
+      const res = await httpFetch('https://farsiplex.com/movie/', { headers: { Referer: 'https://farsiplex.com/' }, timeoutMs: 8000 });
       if (!res.ok) return { items: [] };
       if (/دسترسی محدود|Just a moment/i.test(res.text)) return { items: [] };
       return { items: parseFarsiplexList(res.text) };
-    })),
+    }),
   };
 
   const keys = Object.keys(loads);
@@ -1807,25 +1966,105 @@ async function buildHomeFeed() {
     .filter((row) => (network.isIran === null ? true : row.vpnRequired !== network.isIran) && row.items.length > 0)
     .map((row) => ({ ...row, items: row.items.slice(0, 24) }));
 
-  // Hero rotates on every refresh so it follows the current connection state.
+  // Always keep a useful local fallback if all remote sources are unavailable.
+  if (!usableRows.length) usableRows.push(...buildLocalHomeFeed().rows);
+
+  // Hero rotates on refresh so it follows the current connection state.
   const heroPool = usableRows.flatMap((r) => r.items).filter((i) => i.poster && i.provider !== 'persianhive');
   const hero = heroPool.length ? heroPool[Math.floor(Math.random() * Math.min(heroPool.length, 8))] : (usableRows[0]?.items?.[0] || null);
 
-  const payload = { hero, rows: usableRows };
+  const updatedAt = Date.now();
+  const payload = { hero, rows: usableRows, updatedAt };
   sessionCache.homeCache = {
     data: payload,
     key: cacheKey,
-    expiresAt: Date.now() + 3 * 60 * 1000,
+    updatedAt,
+    expiresAt: updatedAt + 3 * 60 * 1000,
   };
   return payload;
 }
 
+function startHomeFeedRefresh(force = false) {
+  if (homeRefreshPromise) return homeRefreshPromise;
+  if (!force && Date.now() < nextHomeRefreshAt) return null;
+
+  nextHomeRefreshAt = Date.now() + 30 * 1000;
+  const refresh = buildHomeFeed(force);
+  homeRefreshPromise = refresh;
+  refresh
+    .catch((err) => {
+      if (sessionCache.homeCache.data) sessionCache.homeCache.expiresAt = Date.now() + 30 * 1000;
+      nextHomeRefreshAt = Date.now() + 30 * 1000;
+      console.warn(`Home feed refresh failed: ${err?.message || err}`);
+    })
+    .finally(() => {
+      if (homeRefreshPromise === refresh) homeRefreshPromise = null;
+    });
+  return refresh;
+}
+
+function getHomeFeedSnapshot(force = false) {
+  if (!sessionCache.homeCache.data) {
+    sessionCache.homeCache = {
+      data: buildLocalHomeFeed(),
+      key: 'local',
+      updatedAt: 0,
+      expiresAt: 0,
+    };
+  }
+
+  if (force) {
+    nextHomeRefreshAt = 0;
+    startHomeFeedRefresh(true);
+  } else if (Date.now() >= sessionCache.homeCache.expiresAt) {
+    startHomeFeedRefresh(false);
+  }
+
+  return {
+    feed: sessionCache.homeCache.data,
+    refreshing: Boolean(homeRefreshPromise),
+  };
+}
+
 function sendJson(res, status, data) {
-  const body = JSON.stringify(data, null, 2);
-  res.writeHead(status, {
+  const json = Buffer.from(JSON.stringify(data));
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-  });
+  };
+  let body = json;
+  const acceptsGzip = /(?:^|,)\s*gzip\b/i.test(res.req?.headers?.['accept-encoding'] || '');
+  if (acceptsGzip && json.length >= 1024) {
+    body = gzipSync(json, { level: 5 });
+    headers['Content-Encoding'] = 'gzip';
+    headers.Vary = 'Accept-Encoding';
+  }
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+function sendStaticAsset(req, res, data, contentType, cacheControl, modifiedAt = Date.now()) {
+  const etag = `W/"${data.length.toString(16)}-${Math.trunc(modifiedAt).toString(16)}"`;
+  const compressible = data.length >= 1024 && /(?:javascript|css|html|json)/i.test(contentType);
+  const headers = {
+    'Content-Type': contentType,
+    'Cache-Control': cacheControl,
+    'ETag': etag,
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (compressible) headers.Vary = 'Accept-Encoding';
+  if (req.headers['if-none-match'] === etag) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+
+  let body = data;
+  const acceptsGzip = /(?:^|,)\s*gzip\b/i.test(req.headers['accept-encoding'] || '');
+  if (acceptsGzip && compressible) {
+    body = gzipSync(data, { level: 5 });
+    headers['Content-Encoding'] = 'gzip';
+  }
+  res.writeHead(200, headers);
   res.end(body);
 }
 
@@ -1858,13 +2097,16 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (reqUrl.pathname === '/api/home' && req.method === 'GET') {
-    try {
-      const network = await detectNetwork(false);
-      const feed = await buildHomeFeed();
-      return sendJson(res, 200, { ok: true, network, hero: feed.hero, rows: feed.rows });
-    } catch (err) {
-      return sendJson(res, 500, { ok: false, error: err?.message || String(err), rows: [] });
-    }
+    const forceRefresh = reqUrl.searchParams.get('refresh') === '1';
+    const { feed, refreshing } = getHomeFeedSnapshot(forceRefresh);
+    return sendJson(res, 200, {
+      ok: true,
+      network: sessionCache.network.data || null,
+      hero: feed.hero,
+      rows: feed.rows,
+      updatedAt: feed.updatedAt || 0,
+      refreshing,
+    });
   }
 
   if (reqUrl.pathname === '/api/search' && req.method === 'GET') {
@@ -1934,51 +2176,32 @@ const server = http.createServer(async (req, res) => {
     const sendPlaceholder = () => {
       res.writeHead(200, {
         'Content-Type': 'image/svg+xml; charset=utf-8',
-        'Cache-Control': 'public, max-age=300',
+        'Cache-Control': 'public, max-age=3600',
       });
       res.end(posterPlaceholderSvg(imgTitle));
     };
 
-    if (!/^https?:\/\//i.test(imgUrl)) return sendPlaceholder();
-
-    const tryFetchImage = async (fetchUrl, referer) => {
-      const upstream = await fetch(fetchUrl, {
-        headers: {
-          'User-Agent': UA,
-          Referer: referer,
-          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-          'Accept-Language': 'fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7',
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!upstream.ok) return null;
-      const ct = upstream.headers.get('content-type') || '';
-      if (!ct.startsWith('image/')) return null;
-      return { buf: Buffer.from(await upstream.arrayBuffer()), ct };
-    };
+    if (!imgUrl) return sendPlaceholder();
+    if (!/^https?:\/\//i.test(imgUrl)) {
+      res.writeHead(400, { 'Cache-Control': 'no-store' });
+      return res.end('Invalid poster URL');
+    }
 
     try {
-      const parsedImg = new URL(imgUrl);
-      const origin = parsedImg.origin + '/';
-      let result = await tryFetchImage(imgUrl, origin);
-
-      // Fallback public image proxy for hosts that block datacenter IPs
+      const result = await loadPoster(imgUrl);
       if (!result) {
-        try {
-          const bareUrl = `${parsedImg.host}${parsedImg.pathname}${parsedImg.search}`;
-          result = await tryFetchImage(`https://images.weserv.nl/?url=${encodeURIComponent(bareUrl)}`, '');
-        } catch {}
+        res.writeHead(404, { 'Cache-Control': 'no-store' });
+        return res.end('Poster unavailable');
       }
-
-      if (!result) return sendPlaceholder();
       res.writeHead(200, {
-        'Content-Type': result.ct,
-        'Cache-Control': 'public, max-age=3600',
+        'Content-Type': result.contentType,
+        'Cache-Control': 'public, max-age=604800, stale-while-revalidate=2592000',
+        'X-Content-Type-Options': 'nosniff',
       });
-      return res.end(result.buf);
+      return res.end(result.buffer);
     } catch {
-      return sendPlaceholder();
+      res.writeHead(502, { 'Cache-Control': 'no-store' });
+      return res.end('Poster proxy failed');
     }
   }
 
@@ -2071,22 +2294,23 @@ const server = http.createServer(async (req, res) => {
     if (stat.isFile()) {
       const ext = path.extname(fullPath).toLowerCase();
       const data = await fs.readFile(fullPath);
-      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-      return res.end(data);
+      const cacheControl = ['.html', '.css', '.js', '.mjs'].includes(ext) ? 'no-cache' : 'public, max-age=3600';
+      return sendStaticAsset(req, res, data, MIME_TYPES[ext] || 'application/octet-stream', cacheControl, stat.mtimeMs);
     }
   } catch {}
 
   // SPA fallback to template/index.html
   try {
-    const html = await fs.readFile(path.join(TEMPLATE_DIR, 'index.html'), 'utf8');
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(html);
+    const indexPath = path.join(TEMPLATE_DIR, 'index.html');
+    const [html, stat] = await Promise.all([fs.readFile(indexPath), fs.stat(indexPath)]);
+    return sendStaticAsset(req, res, html, MIME_TYPES['.html'], 'no-cache', stat.mtimeMs);
   } catch (err) {
     res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end(`Template missing: ${err.message}`);
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => {
+const HOST = process.env.HOST || '127.0.0.1';
+server.listen(PORT, HOST, () => {
   process.stdout.write(`http://127.0.0.1:${PORT}\n`);
 });

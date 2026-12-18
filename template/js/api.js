@@ -11,8 +11,8 @@ export async function fetchNetwork(refresh = false) {
   return res.json();
 }
 
-export async function fetchHomeFeed() {
-  const res = await fetch('/api/home');
+export async function fetchHomeFeed({ refresh = false, signal } = {}) {
+  const res = await fetch(`/api/home${refresh ? '?refresh=1' : ''}`, { signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -27,9 +27,28 @@ export async function fetchDetails(providerKey, url) {
   return res.json();
 }
 
-export function imgProxyUrl(rawUrl, title = '') {
-  const t = title ? `&title=${encodeURIComponent(title)}` : '';
-  return `/api/img?url=${encodeURIComponent(rawUrl || '')}${t}`;
+export function imgProxyUrl(rawUrl) {
+  // Keep the URL stable so the browser and server can share cached posters.
+  return `/api/img?url=${encodeURIComponent(rawUrl || '')}`;
+}
+
+export function externalImageProxyUrl(rawUrl) {
+  if (!rawUrl) return '';
+  try {
+    const base = typeof window !== 'undefined' ? window.location.href : 'https://localhost/';
+    const source = new URL(rawUrl, base).href;
+    const params = new URLSearchParams({
+      url: source,
+      w: '420',
+      h: '630',
+      fit: 'cover',
+      output: 'webp',
+      q: '78',
+    });
+    return `https://images.weserv.nl/?${params}`;
+  } catch {
+    return '';
+  }
 }
 
 export function placeholderUrl(title = '') {

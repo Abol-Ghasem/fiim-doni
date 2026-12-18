@@ -1,20 +1,42 @@
-import { fetchDetails, imgProxyUrl, placeholderUrl } from './api.js';
+import { externalImageProxyUrl, fetchDetails, imgProxyUrl, placeholderUrl } from './api.js';
 import { copyLink, openPlayer, showToast } from './player.js';
+
+let cachedMyList = null;
+let cachedMyListKeys = null;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === 'nf_mylist') {
+      cachedMyList = null;
+      cachedMyListKeys = null;
+    }
+  });
+}
 
 export function escapeHtml(s = '') {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 export function getMyList() {
+  if (cachedMyList) return cachedMyList;
   try {
-    return JSON.parse(localStorage.getItem('nf_mylist') || '[]');
+    const parsed = JSON.parse(localStorage.getItem('nf_mylist') || '[]');
+    cachedMyList = Array.isArray(parsed) ? parsed : [];
   } catch {
-    return [];
+    cachedMyList = [];
   }
+  return cachedMyList;
+}
+
+function getMyListKeys() {
+  if (!cachedMyListKeys) {
+    cachedMyListKeys = new Set(getMyList().map((item) => `${item.provider || ''}\u0000${item.url || ''}`));
+  }
+  return cachedMyListKeys;
 }
 
 export function isInMyList(item) {
-  return getMyList().some((x) => x.url === item.url && x.provider === item.provider);
+  return getMyListKeys().has(`${item.provider || ''}\u0000${item.url || ''}`);
 }
 
 export function toggleMyList(item, onUpdate) {
@@ -27,7 +49,9 @@ export function toggleMyList(item, onUpdate) {
     list.unshift(item);
     showToast('به لیست من اضافه شد');
   }
-  localStorage.setItem('nf_mylist', JSON.stringify(list.slice(0, 80)));
+  cachedMyList = list.slice(0, 80);
+  cachedMyListKeys = null;
+  localStorage.setItem('nf_mylist', JSON.stringify(cachedMyList));
   if (onUpdate) onUpdate();
 }
 
@@ -49,28 +73,105 @@ export function getContinueWatching() {
   }
 }
 
-// Loads the poster directly in the browser first (works for hosts that block
-// datacenter IPs but allow residential users), then the server proxy, then an
-// SVG placeholder — so a card never ends up blank.
-export function applyPosterSources(imgEl, rawUrl, title = '') {
-  if (!imgEl) return;
-  const chain = [];
-  if (rawUrl) {
-    chain.push(rawUrl);
-    chain.push(imgProxyUrl(rawUrl, title));
-  }
-  chain.push(placeholderUrl(title));
+const lazyPosterObserver = typeof IntersectionObserver === 'undefined'
+  ? null
+  : new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        lazyPosterObserver.unobserve(entry.target);
+        entry.target._startPosterLoad?.();
+      }
+    }, { rootMargin: '320px 420px' });
 
-  let idx = 0;
-  const setNext = () => {
-    if (idx >= chain.length) return;
-    imgEl.src = chain[idx++];
+// Try the source URL, the same-origin server proxy, then a browser-side image
+// proxy. The latter is useful when the app host cannot reach the poster host.
+export function applyPosterSources(imgEl, rawUrl, title = '', { priority = false, fallbackUrls = [] } = {}) {
+  if (!imgEl) return;
+
+  const token = Symbol('poster-load');
+  const alternatives = Array.isArray(fallbackUrls) ? fallbackUrls : [fallbackUrls];
+  const imageUrls = [...new Set([rawUrl, ...alternatives]
+    .filter((url) => typeof url === 'string' && url.trim())
+    .map((url) => url.trim()))];
+  const sources = [...new Set([
+    ...imageUrls,
+    ...imageUrls.map(imgProxyUrl),
+    ...imageUrls.map(externalImageProxyUrl),
+  ].filter(Boolean))];
+  const placeholder = placeholderUrl(title);
+  imgEl._posterLoadToken = token;
+  imgEl.decoding = 'async';
+  imgEl.loading = priority ? 'eager' : 'lazy';
+  imgEl.fetchPriority = priority ? 'high' : 'auto';
+  imgEl.classList.add('is-loading');
+
+  let finished = false;
+  let sourceIndex = 0;
+  let sourceTimer = 0;
+  let hardTimer = 0;
+
+  const isActive = () => !finished && imgEl._posterLoadToken === token;
+  const clearTimers = () => {
+    clearTimeout(sourceTimer);
+    clearTimeout(hardTimer);
   };
-  imgEl.addEventListener('error', setNext);
-  setNext();
+  const finish = () => {
+    if (!isActive()) return;
+    finished = true;
+    clearTimers();
+    imgEl.classList.remove('is-loading');
+  };
+  const showPlaceholder = () => {
+    if (!isActive()) return;
+    finished = true;
+    clearTimers();
+    imgEl.onload = () => imgEl.classList.remove('is-loading');
+    imgEl.onerror = () => imgEl.classList.remove('is-loading');
+    imgEl.src = placeholder;
+  };
+  const tryNextSource = () => {
+    if (!isActive()) return;
+    clearTimeout(sourceTimer);
+    if (sourceIndex >= sources.length) {
+      showPlaceholder();
+      return;
+    }
+
+    const source = sources[sourceIndex++];
+    const isExternalProxy = source.startsWith('https://images.weserv.nl/');
+    const isServerProxy = source.startsWith('/api/img?');
+    const timeoutMs = isExternalProxy ? 10000 : (isServerProxy ? 4500 : 5000);
+    imgEl.onload = () => {
+      if (!isActive()) return;
+      finish();
+    };
+    imgEl.onerror = () => {
+      if (isActive()) tryNextSource();
+    };
+    sourceTimer = setTimeout(() => {
+      if (isActive()) tryNextSource();
+    }, timeoutMs);
+    imgEl.src = source;
+  };
+  const start = () => {
+    if (!isActive()) return;
+    lazyPosterObserver?.unobserve(imgEl);
+    imgEl.loading = 'eager';
+    if (!sources.length) {
+      showPlaceholder();
+      return;
+    }
+    // Don't let a stalled remote host keep a card in shimmer state forever.
+    hardTimer = setTimeout(showPlaceholder, 25000);
+    tryNextSource();
+  };
+
+  imgEl._startPosterLoad = start;
+  if (priority || !lazyPosterObserver) start();
+  else lazyPosterObserver.observe(imgEl);
 }
 
-export function createPosterCard(item, { onOpen, onListChange } = {}) {
+export function createPosterCard(item, { onOpen, onListChange, priority = false } = {}) {
   const card = document.createElement('div');
   card.className = 'nf-card';
   card.tabIndex = 0;
@@ -100,7 +201,10 @@ export function createPosterCard(item, { onOpen, onListChange } = {}) {
     </div>
   `;
 
-  applyPosterSources(card.querySelector('img'), item.poster || '', item.title);
+  applyPosterSources(card.querySelector('img'), item.poster || '', item.title, {
+    priority,
+    fallbackUrls: item.posterFallback ? [item.posterFallback] : [],
+  });
 
   const openFn = () => (onOpen ? onOpen(item) : openTitleModal(item, onListChange));
   card.addEventListener('click', (e) => {
@@ -139,9 +243,11 @@ export function createCarouselRow(row, options = {}) {
   `;
 
   const track = sec.querySelector('.nf-carousel-track');
-  for (const item of row.items || []) {
-    track.appendChild(createPosterCard(item, options));
-  }
+  const items = row.items || [];
+  const priorityCount = Number(options.priorityCount) || 0;
+  items.forEach((item, index) => {
+    track.appendChild(createPosterCard(item, { ...options, priority: index < priorityCount }));
+  });
 
   sec.querySelector('.nf-slider-arrow.next').addEventListener('click', () => {
     track.scrollBy({ left: -track.clientWidth * 0.78, behavior: 'smooth' });
@@ -200,7 +306,10 @@ export async function openTitleModal(item, onListChange) {
   document.body.style.overflow = 'hidden';
 
   const heroImg = content.querySelector('.nf-modal-hero img');
-  applyPosterSources(heroImg, item.poster || '', item.title);
+  applyPosterSources(heroImg, item.poster || '', item.title, {
+    priority: true,
+    fallbackUrls: item.posterFallback ? [item.posterFallback] : [],
+  });
 
   const listBtn = document.getElementById('modalHeroListBtn');
   listBtn.addEventListener('click', () => {
@@ -217,12 +326,11 @@ export async function openTitleModal(item, onListChange) {
   const links = data.links || [];
   const seasons = data.seasons || [];
 
-  if (!heroImg && meta.poster) {
-    const hero = content.querySelector('.nf-modal-hero');
-    const img = document.createElement('img');
-    img.alt = item.title;
-    hero.prepend(img);
-    applyPosterSources(img, meta.poster, item.title);
+  if (heroImg && !item.poster && meta.poster) {
+    applyPosterSources(heroImg, meta.poster, item.title, {
+      priority: true,
+      fallbackUrls: meta.posterFallback ? [meta.posterFallback] : [],
+    });
   }
 
   // Find first playable links for hero Play button

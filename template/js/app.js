@@ -19,11 +19,80 @@ const searchInput = document.getElementById('headerSearchInput');
 const searchToggleBtn = document.getElementById('searchToggleBtn');
 const searchClearBtn = document.getElementById('searchClearBtn');
 
+const HOME_CACHE_KEY = 'fiim-doni:home:v1';
+const HOME_CACHE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
+
 let providersCache = [];
 let networkCache = null;
 let networkKey = '';
-let homeDataCache = null;
+let homeDataCache = readCachedHomeFeed();
+let homeRefreshTask = null;
+let forceHomeRefresh = false;
+let activeRoute = 'home';
 let lastSearchQuery = '';
+
+function readCachedHomeFeed() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || 'null');
+    if (!cached?.data || !Array.isArray(cached.data.rows)) return null;
+    if (Date.now() - Number(cached.savedAt || 0) > HOME_CACHE_MAX_AGE) return null;
+    return cached.data;
+  } catch {
+    return null;
+  }
+}
+
+function saveHomeFeed(data) {
+  if (!data || !Array.isArray(data.rows)) return;
+  homeDataCache = data;
+  try {
+    // Persist only what the UI needs; do not store network/IP metadata.
+    const cachedData = {
+      hero: data.hero || null,
+      rows: data.rows,
+      updatedAt: Number(data.updatedAt) || 0,
+    };
+    localStorage.setItem(HOME_CACHE_KEY, JSON.stringify({ savedAt: Date.now(), data: cachedData }));
+  } catch {}
+}
+
+function isBrowseRoute(route) {
+  return route === 'home' || route === 'series' || route === 'movies' || route === 'latest';
+}
+
+function startHomeRefreshPoll() {
+  if (homeRefreshTask || !homeDataCache) return;
+  const startingVersion = Number(homeDataCache.updatedAt) || 0;
+
+  homeRefreshTask = (async () => {
+    for (let attempt = 0; attempt < 15; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 900 : 1800));
+      if (document.visibilityState === 'hidden') return;
+
+      let fresh;
+      try {
+        fresh = await fetchHomeFeed();
+      } catch {
+        return;
+      }
+
+      if (fresh.network) {
+        networkCache = fresh.network;
+        networkKey = networkStateKey(fresh.network);
+      }
+      if (Number(fresh.updatedAt) > startingVersion && Number(fresh.updatedAt) > 0) {
+        saveHomeFeed(fresh);
+        if (isBrowseRoute(activeRoute) && document.getElementById('detailModal').hidden && document.getElementById('playerOverlay').hidden) {
+          await renderBrowsePage(activeRoute, { preserveScroll: true });
+        }
+        return;
+      }
+      if (!fresh.refreshing) return;
+    }
+  })()
+    .catch(() => {})
+    .finally(() => { homeRefreshTask = null; });
+}
 
 function updateHeaderScrolled() {
   const solid = window.location.hash.startsWith('#search') || window.location.hash.startsWith('#mylist');
@@ -101,6 +170,7 @@ async function checkNetworkChange() {
       networkCache = net;
       networkKey = newKey;
       homeDataCache = null;
+      forceHomeRefresh = true;
       await refreshProviders();
       await handleRoute();
     }
@@ -109,7 +179,10 @@ async function checkNetworkChange() {
 
 setInterval(checkNetworkChange, 60 * 1000);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') checkNetworkChange();
+  if (document.visibilityState === 'visible') {
+    checkNetworkChange();
+    startHomeRefreshPoll();
+  }
 });
 
 // --- Pages -------------------------------------------------------------------
@@ -140,7 +213,10 @@ function renderBillboard(hero) {
     </div>
   `;
 
-  applyPosterSources(sec.querySelector('.nf-billboard-bg'), hero.poster || '', hero.title);
+  applyPosterSources(sec.querySelector('.nf-billboard-bg'), hero.poster || '', hero.title, {
+    priority: true,
+    fallbackUrls: hero.posterFallback ? [hero.posterFallback] : [],
+  });
   sec.querySelector('#heroPlayBtn').addEventListener('click', () => openTitleModal(hero));
   sec.querySelector('#heroInfoBtn').addEventListener('click', () => openTitleModal(hero));
   const listBtn = sec.querySelector('#heroListBtn');
@@ -166,18 +242,22 @@ function renderLoadingBrowse() {
 
 async function getHome() {
   if (!homeDataCache) {
-    homeDataCache = await fetchHomeFeed();
-    if (homeDataCache.network) {
-      networkCache = homeDataCache.network;
-      networkKey = networkStateKey(homeDataCache.network);
+    const data = await fetchHomeFeed({ refresh: forceHomeRefresh });
+    forceHomeRefresh = false;
+    saveHomeFeed(data);
+    if (data.network) {
+      networkCache = data.network;
+      networkKey = networkStateKey(data.network);
     }
   }
+  startHomeRefreshPoll();
   return homeDataCache;
 }
 
-async function renderBrowsePage(mode = 'home') {
+async function renderBrowsePage(mode = 'home', { preserveScroll = false } = {}) {
+  const restoreScrollY = preserveScroll ? window.scrollY : 0;
   setActiveNav(mode);
-  renderLoadingBrowse();
+  if (!preserveScroll) renderLoadingBrowse();
 
   try {
     const feed = await getHome();
@@ -213,8 +293,10 @@ async function renderBrowsePage(mode = 'home') {
     const wrap = document.createElement('div');
     wrap.className = `nf-rows-wrap${mode !== 'home' ? ' no-overlap' : ''}`;
 
+    let prioritizedRowAdded = false;
     if (mode === 'home' && cont.length > 0) {
-      wrap.appendChild(createCarouselRow({ title: 'ادامه تماشا', items: cont }));
+      wrap.appendChild(createCarouselRow({ title: 'ادامه تماشا', items: cont }, { priorityCount: 4 }));
+      prioritizedRowAdded = true;
     }
 
     if (rows.length === 0) {
@@ -224,11 +306,13 @@ async function renderBrowsePage(mode = 'home') {
       wrap.appendChild(empty);
     } else {
       for (const row of rows) {
-        wrap.appendChild(createCarouselRow(row));
+        wrap.appendChild(createCarouselRow(row, { priorityCount: prioritizedRowAdded ? 0 : 4 }));
+        prioritizedRowAdded = true;
       }
     }
 
     appRoot.appendChild(wrap);
+    if (preserveScroll) window.scrollTo(0, restoreScrollY);
   } catch (err) {
     appRoot.innerHTML = `<div class="nf-empty-state" style="margin-top:100px;">بارگذاری محتوا با خطا مواجه شد. دوباره تلاش کنید.</div>`;
   }
@@ -297,35 +381,40 @@ async function renderSearchPage(initialQuery = '') {
   searchInput.value = initialQuery;
   searchClearBtn.hidden = false;
 
-  resultsArea.innerHTML = `<div style="padding: 8px 4px; font-size: 14px; font-weight: 700;">نتایج جستجو برای «${escapeHtml(initialQuery)}»</div>
-    <div class="nf-search-loading">در حال جستجو...</div>`;
+  resultsArea.innerHTML = `
+    <div class="nf-search-loading">در حال جستجو برای «${escapeHtml(initialQuery)}»...</div>
+    <div class="nf-grid nf-search-grid"></div>
+  `;
 
+  const grid = resultsArea.querySelector('.nf-search-grid');
+  const seen = new Set();
   const collected = [];
   let pending = usableProviders.length;
   let firstRenderDone = false;
+  let flushQueued = false;
 
   const flush = () => {
-    const seen = new Set();
-    const merged = [];
-    for (const it of collected) {
-      const key = `${(it.title || '').toLowerCase().trim()}::${it.type || ''}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      merged.push(it);
-    }
+    if (flushQueued) return;
+    flushQueued = true;
+    requestAnimationFrame(() => {
+      flushQueued = false;
+      if (lastSearchQuery !== initialQuery) return;
 
-    resultsArea.innerHTML = `
-      <div class="nf-search-headline">نتایج برای «${escapeHtml(initialQuery)}» (${merged.length})</div>
-      <div class="nf-grid nf-search-grid"></div>
-    `;
-    const grid = resultsArea.querySelector('.nf-search-grid');
-    if (merged.length === 0) {
-      resultsArea.innerHTML = `<div class="nf-empty-state">نتیجه‌ای یافت نشد. املای دیگری را امتحان کنید.</div>`;
-      return;
-    }
-    for (const item of merged) {
-      grid.appendChild(createPosterCard(item));
-    }
+      const fragment = document.createDocumentFragment();
+      for (const item of collected.splice(0)) {
+        const key = `${(item.title || '').toLowerCase().trim()}::${item.type || ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fragment.appendChild(createPosterCard(item));
+      }
+      if (fragment.childNodes.length) {
+        grid.hidden = false;
+        grid.appendChild(fragment);
+        firstRenderDone = true;
+        const loading = resultsArea.querySelector('.nf-search-loading');
+        if (loading) loading.remove();
+      }
+    });
   };
 
   usableProviders.forEach(async (p) => {
@@ -346,7 +435,7 @@ async function renderSearchPage(initialQuery = '') {
       }
     } catch {} finally {
       pending--;
-      if (pending === 0 && !firstRenderDone) {
+      if (lastSearchQuery === initialQuery && pending === 0 && !firstRenderDone) {
         resultsArea.innerHTML = `<div class="nf-empty-state">نتیجه‌ای یافت نشد. اتصال اینترنت را بررسی کنید یا نام دیگری را امتحان کنید.</div>`;
       }
     }
@@ -358,6 +447,7 @@ async function handleRoute() {
   const rawHash = window.location.hash || '#home';
   const [routePart, queryPart] = rawHash.slice(1).split('?');
   const params = new URLSearchParams(queryPart || '');
+  activeRoute = routePart || 'home';
 
   window.scrollTo({ top: 0, behavior: 'instant' });
 

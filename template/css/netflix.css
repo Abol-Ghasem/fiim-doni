@@ -447,6 +447,8 @@ button, input, select {
 
 .nf-row {
   position: relative;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 390px;
 }
 
 .nf-row-head {
@@ -550,6 +552,17 @@ button, input, select {
   height: 100%;
   object-fit: cover;
   display: block;
+  background: linear-gradient(100deg, #171717 25%, #292929 45%, #171717 65%);
+  background-size: 220% 100%;
+}
+
+.nf-card-poster img.is-loading {
+  animation: nfPosterShimmer 1.25s ease-in-out infinite;
+}
+
+@keyframes nfPosterShimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -120% 0; }
 }
 
 .nf-poster-placeholder {

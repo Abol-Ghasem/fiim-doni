@@ -1,6 +1,9 @@
 import { streamProxyUrl } from './api.js';
 
 let hlsInstance = null;
+let hlsLoaderPromise = null;
+let playbackRequestId = 0;
+let expectedMediaUrl = '';
 let currentState = {
   title: '',
   subtitle: '',
@@ -41,6 +44,8 @@ export async function copyLink(url) {
 }
 
 function destroyPlayer() {
+  playbackRequestId++;
+  expectedMediaUrl = '';
   if (hlsInstance) {
     hlsInstance.destroy();
     hlsInstance = null;
@@ -51,15 +56,67 @@ function destroyPlayer() {
   noticeEl.hidden = true;
 }
 
-function loadSource() {
+function loadHlsScript(url) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) {
+        script.remove();
+        reject(error);
+      } else if (window.Hls) {
+        resolve(window.Hls);
+      } else {
+        script.remove();
+        reject(new Error('HLS library did not initialize'));
+      }
+    };
+    const timer = setTimeout(() => finish(new Error('HLS script timed out')), 6500);
+    script.src = url;
+    script.async = true;
+    script.onload = () => finish();
+    script.onerror = () => finish(new Error('HLS script failed to load'));
+    document.head.appendChild(script);
+  });
+}
+
+function ensureHlsLoaded() {
+  if (window.Hls) return Promise.resolve(window.Hls);
+  if (hlsLoaderPromise) return hlsLoaderPromise;
+
+  const sources = [
+    'https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js',
+    'https://unpkg.com/hls.js@1.5.18/dist/hls.min.js',
+  ];
+  hlsLoaderPromise = (async () => {
+    for (const source of sources) {
+      try {
+        return await loadHlsScript(source);
+      } catch {}
+    }
+    throw new Error('Could not load the HLS playback library');
+  })();
+  hlsLoaderPromise.catch(() => { hlsLoaderPromise = null; });
+  return hlsLoaderPromise;
+}
+
+async function loadSource() {
   const linkObj = currentState.links[currentState.activeIndex];
   if (!linkObj) return;
+  const requestId = ++playbackRequestId;
+  expectedMediaUrl = '';
 
   if (hlsInstance) {
     hlsInstance.destroy();
     hlsInstance = null;
   }
 
+  // Replacing src or attaching Hls.js resets the media element; calling
+  // video.load() on an empty source can itself emit an error event.
+  video.pause();
   noticeEl.hidden = true;
   const rawUrl = linkObj.url;
   const ref = linkObj.referer || '';
@@ -70,30 +127,54 @@ function loadSource() {
   externalBtn.href = rawUrl;
   proxyToggleBtn.textContent = currentState.useProxy ? 'حالت پخش: بهینه' : 'حالت پخش: مستقیم';
 
-  if (isM3u8 && window.Hls && window.Hls.isSupported()) {
-    hlsInstance = new window.Hls();
+  const playNativeSource = () => {
+    video.src = playUrl;
+    expectedMediaUrl = video.src;
+    video.play().catch(() => {});
+  };
+
+  if (!isM3u8 || video.canPlayType('application/vnd.apple.mpegurl')) {
+    playNativeSource();
+    return;
+  }
+
+  try {
+    const Hls = await ensureHlsLoaded();
+    if (requestId !== playbackRequestId || overlay.hidden) return;
+    if (!Hls?.isSupported()) {
+      noticeEl.textContent = 'این مرورگر از پخش HLS پشتیبانی نمی‌کند. لینک را در مرورگر سازگار یا VLC باز کنید.';
+      noticeEl.hidden = false;
+      return;
+    }
+
+    hlsInstance = new Hls();
+    expectedMediaUrl = 'hls';
     hlsInstance.loadSource(playUrl);
     hlsInstance.attachMedia(video);
-    hlsInstance.on(window.Hls.Events.MANIFEST_PARSED, () => {
+    hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
       video.play().catch(() => {});
     });
-    hlsInstance.on(window.Hls.Events.ERROR, (_, data) => {
-      if (data.fatal) {
+    hlsInstance.on(Hls.Events.ERROR, (_, data) => {
+      if (data.fatal && requestId === playbackRequestId) {
         noticeEl.innerHTML = 'پخش این استریم با خطا مواجه شد. حالت پخش را تغییر دهید یا لینک را در VLC باز کنید.';
         noticeEl.hidden = false;
       }
     });
-  } else {
-    video.src = playUrl;
-    video.play().catch(() => {});
+  } catch {
+    if (requestId !== playbackRequestId || overlay.hidden) return;
+    noticeEl.textContent = 'بارگیری پخش‌کننده HLS ناموفق بود. اتصال اینترنت را بررسی کنید یا لینک را با VLC باز کنید.';
+    noticeEl.hidden = false;
   }
 }
 
 video.addEventListener('error', () => {
+  if (overlay.hidden || !expectedMediaUrl) return;
+  if (expectedMediaUrl === 'hls' && hlsInstance) return;
+  if (expectedMediaUrl !== 'hls' && video.currentSrc !== expectedMediaUrl) return;
   const linkObj = currentState.links[currentState.activeIndex];
   if (!linkObj) return;
   const isMkv = /\.mkv(\?|$)/i.test(linkObj.url);
-  noticeEl.innerHTML = isMkv
+  noticeEl.textContent = isMkv
     ? 'مرورگر از فرمت MKV پشتیبانی کامل ندارد. لینک را کپی و در VLC یا MX Player پخش کنید.'
     : 'پخش در مرورگر ممکن نشد. لینک را کپی و در VLC یا MX Player باز کنید.';
   noticeEl.hidden = false;
