@@ -1,0 +1,13 @@
+{
+  "name": "fiim-doni",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Persian RTL film and series browser with a Node.js API proxy",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
