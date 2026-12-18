@@ -4,6 +4,7 @@ let hlsInstance = null;
 let hlsLoaderPromise = null;
 let playbackRequestId = 0;
 let expectedMediaUrl = '';
+let attemptedPlaybackModes = new Set();
 let currentState = {
   title: '',
   subtitle: '',
@@ -103,11 +104,28 @@ function ensureHlsLoaded() {
   return hlsLoaderPromise;
 }
 
+function playbackModeKey(linkObj, useProxy) {
+  return JSON.stringify([linkObj.url, useProxy ? 'proxy' : 'direct']);
+}
+
+function tryAlternatePlaybackMode(requestId) {
+  if (requestId !== playbackRequestId) return false;
+  const linkObj = currentState.links[currentState.activeIndex];
+  if (!linkObj) return false;
+
+  const alternateMode = !currentState.useProxy;
+  if (attemptedPlaybackModes.has(playbackModeKey(linkObj, alternateMode))) return false;
+  currentState.useProxy = alternateMode;
+  loadSource();
+  return true;
+}
+
 async function loadSource() {
   const linkObj = currentState.links[currentState.activeIndex];
   if (!linkObj) return;
   const requestId = ++playbackRequestId;
   expectedMediaUrl = '';
+  attemptedPlaybackModes.add(playbackModeKey(linkObj, currentState.useProxy));
 
   if (hlsInstance) {
     hlsInstance.destroy();
@@ -156,7 +174,8 @@ async function loadSource() {
     });
     hlsInstance.on(Hls.Events.ERROR, (_, data) => {
       if (data.fatal && requestId === playbackRequestId) {
-        noticeEl.innerHTML = 'پخش این استریم با خطا مواجه شد. حالت پخش را تغییر دهید یا لینک را در VLC باز کنید.';
+        if (tryAlternatePlaybackMode(requestId)) return;
+        noticeEl.textContent = 'استریم با حالت پروکسی و مستقیم پخش نشد. کیفیت دیگری را امتحان کنید یا لینک را در VLC باز کنید.';
         noticeEl.hidden = false;
       }
     });
@@ -171,16 +190,25 @@ video.addEventListener('error', () => {
   if (overlay.hidden || !expectedMediaUrl) return;
   if (expectedMediaUrl === 'hls' && hlsInstance) return;
   if (expectedMediaUrl !== 'hls' && video.currentSrc !== expectedMediaUrl) return;
+  const requestId = playbackRequestId;
+  if (tryAlternatePlaybackMode(requestId)) return;
+
   const linkObj = currentState.links[currentState.activeIndex];
   if (!linkObj) return;
   const isMkv = /\.mkv(\?|$)/i.test(linkObj.url);
-  noticeEl.textContent = isMkv
-    ? 'مرورگر از فرمت MKV پشتیبانی کامل ندارد. لینک را کپی و در VLC یا MX Player پخش کنید.'
-    : 'پخش در مرورگر ممکن نشد. لینک را کپی و در VLC یا MX Player باز کنید.';
+  const mediaErrorCode = video.error?.code;
+  if (isMkv) {
+    noticeEl.textContent = 'مرورگر از فرمت MKV پشتیبانی کامل ندارد. لینک را کپی و در VLC یا MX Player پخش کنید.';
+  } else if (mediaErrorCode === 3 || mediaErrorCode === 4) {
+    noticeEl.textContent = 'مرورگر نتوانست کدک یا فرمت این فایل را باز کند. کیفیت دیگری را امتحان کنید یا لینک را در VLC باز کنید.';
+  } else {
+    noticeEl.textContent = 'منبع ویدئو در حالت پروکسی و مستقیم پاسخ قابل پخش نداد. لینک را کپی و در VLC یا MX Player باز کنید.';
+  }
   noticeEl.hidden = false;
 });
 
 qualitySelect.addEventListener('change', () => {
+  attemptedPlaybackModes.clear();
   currentState.activeIndex = Number(qualitySelect.value) || 0;
   loadSource();
 });
@@ -207,6 +235,7 @@ export function openPlayer({ title, links = [], startIndex = 0 }) {
     return;
   }
 
+  attemptedPlaybackModes.clear();
   currentState = {
     title,
     links: playable,

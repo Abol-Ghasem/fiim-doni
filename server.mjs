@@ -2218,15 +2218,30 @@ const server = http.createServer(async (req, res) => {
       const fwdHeaders = {
         'User-Agent': UA,
         Referer: ref,
+        Accept: 'video/MP2T,video/mp4,application/vnd.apple.mpegurl,application/x-mpegURL,*/*;q=0.9',
       };
+      try {
+        const refOrigin = new URL(ref).origin;
+        if (refOrigin && refOrigin !== 'null') fwdHeaders.Origin = refOrigin;
+      } catch {}
       if (req.headers.range) fwdHeaders.Range = req.headers.range;
+      if (req.headers['if-range']) fwdHeaders['If-Range'] = req.headers['if-range'];
 
-      const upstream = await fetch(target, {
-        method: req.method,
-        headers: fwdHeaders,
-        redirect: 'follow',
-        signal: AbortSignal.timeout(25000),
-      });
+      // Bound only the wait for upstream headers. Keep the signal alive no longer
+      // than that phase so a valid long-running MP4 body is not cut off at 25s.
+      const upstreamController = new AbortController();
+      const upstreamTimeout = setTimeout(() => upstreamController.abort(), 25000);
+      let upstream;
+      try {
+        upstream = await fetch(target, {
+          method: req.method,
+          headers: fwdHeaders,
+          redirect: 'follow',
+          signal: upstreamController.signal,
+        });
+      } finally {
+        clearTimeout(upstreamTimeout);
+      }
 
       const ct = upstream.headers.get('content-type') || '';
       const isM3u8 = /\.m3u8(\?|$)/i.test(target) || ct.includes('mpegurl') || ct.includes('m3u8');
